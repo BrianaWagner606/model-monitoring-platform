@@ -1,0 +1,95 @@
+{
+  "Comment": "Automated retraining workflow triggered by model drift detection",
+  "StartAt": "NotifyRetrainingStarted",
+  "States": {
+    "NotifyRetrainingStarted": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn.$": "$.sns_topic_arn",
+        "Subject": "MLOps: Retraining triggered by drift detection",
+        "Message.$": "States.Format('Drift detected on endpoint {}. Starting retraining pipeline. Execution ID: {}', $.endpoint_name, $$.Execution.Name)"
+      },
+      "Next": "StartSageMakerPipeline"
+    },
+    "StartSageMakerPipeline": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sagemaker:startPipelineExecution",
+      "Parameters": {
+        "PipelineName.$": "$.pipeline_name",
+        "PipelineExecutionDisplayName.$": "$$.Execution.Name",
+        "PipelineParameters": [
+          {
+            "Name": "InputDataUri",
+            "Value.$": "$.input_data_uri"
+          }
+        ]
+      },
+      "ResultPath": "$.pipeline_execution",
+      "Next": "WaitForPipeline"
+    },
+    "WaitForPipeline": {
+      "Type": "Wait",
+      "Seconds": 300,
+      "Next": "CheckPipelineStatus"
+    },
+    "CheckPipelineStatus": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sagemaker:describePipelineExecution",
+      "Parameters": {
+        "PipelineExecutionArn.$": "$.pipeline_execution.PipelineExecutionArn"
+      },
+      "ResultPath": "$.pipeline_status",
+      "Next": "IsPipelineComplete"
+    },
+    "IsPipelineComplete": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.pipeline_status.PipelineExecutionStatus",
+          "StringEquals": "Succeeded",
+          "Next": "NotifySuccess"
+        },
+        {
+          "Variable": "$.pipeline_status.PipelineExecutionStatus",
+          "StringEquals": "Failed",
+          "Next": "NotifyFailure"
+        },
+        {
+          "Variable": "$.pipeline_status.PipelineExecutionStatus",
+          "StringEquals": "Stopped",
+          "Next": "NotifyFailure"
+        }
+      ],
+      "Default": "WaitForPipeline"
+    },
+    "NotifySuccess": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn.$": "$.sns_topic_arn",
+        "Subject": "MLOps: Retraining completed successfully",
+        "Message.$": "States.Format('Retraining pipeline {} completed. New model registered in Model Registry. Review and approve at: https://console.aws.amazon.com/sagemaker/home#/model-registry', $.pipeline_name)"
+      },
+      "Next": "RetrainingSucceeded"
+    },
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn.$": "$.sns_topic_arn",
+        "Subject": "MLOps: Retraining FAILED — manual intervention required",
+        "Message.$": "States.Format('Retraining pipeline {} failed. Status: {}. Check CloudWatch logs for details.', $.pipeline_name, $.pipeline_status.PipelineExecutionStatus)"
+      },
+      "Next": "RetrainingFailed"
+    },
+    "RetrainingSucceeded": {
+      "Type": "Succeed"
+    },
+    "RetrainingFailed": {
+      "Type": "Fail",
+      "Error": "RetrainingPipelineFailed",
+      "Cause": "The SageMaker retraining pipeline did not complete successfully"
+    }
+  }
+}
